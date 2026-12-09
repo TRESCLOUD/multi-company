@@ -2,8 +2,15 @@
 # Copyright 2023 Tecnativa - Pedro M. Baeza
 # License LGPL-3.0 or later (http://www.gnu.org/licenses/lgpl.html).
 
+import logging
+
 from odoo import api, fields, models
+from odoo.exceptions import UserError
+from odoo.models import TableSQL
 from odoo.orm.identifiers import NewId
+from odoo.tools import SQL
+
+_logger = logging.getLogger(__name__)
 
 
 class MultiCompanyAbstract(models.AbstractModel):
@@ -11,7 +18,6 @@ class MultiCompanyAbstract(models.AbstractModel):
     _description = "Multi-Company Abstract"
 
     company_id = fields.Many2one(
-        string="Company",
         comodel_name="res.company",
         compute="_compute_company_id",
         search="_search_company_id",
@@ -23,7 +29,7 @@ class MultiCompanyAbstract(models.AbstractModel):
     )
 
     @api.depends("company_ids")
-    @api.depends_context("companies", "company", "_check_company_source_id")
+    @api.depends_context("allowed_company_ids", "company", "_check_company_source_id")
     def _compute_company_id(self):
         for record in self:
             # Set this priority computing the company (if included in the allowed ones)
@@ -32,9 +38,7 @@ class MultiCompanyAbstract(models.AbstractModel):
             #   record to be compared.
             # - Otherwise, use current companies of the user, prioritizing main company.
             # - As last resource, use the first allowed company.
-            company_id = self.env.context.get(
-                "_check_company_source_id"
-            ) or self.env.context.get("force_company")
+            company_id = self.env.context.get("_check_company_source_id")
             if company_id in record.company_ids.ids:
                 record.company_id = company_id
             else:
@@ -66,6 +70,47 @@ class MultiCompanyAbstract(models.AbstractModel):
             # We need to workaround an ORM issue to find records with no company
             domain = ["|", ("company_ids", new_op, False)] + domain
         return domain
+
+    def _order_field_to_sql(
+        self,
+        table: TableSQL,
+        field_expr: str,
+        direction: SQL,
+        nulls: SQL,
+    ) -> SQL:
+        """Skip ``company_id`` in ORDER BY instead of raising."""
+        fname = field_expr.split(":", 1)[0].split(".", 1)[0]
+        field = self._fields.get(fname)
+        if fname == "company_id" and field is not None and not field.store:
+            _logger.debug(
+                "%s: ignoring non-stored company_id in ORDER BY term %r.",
+                self._name,
+                field_expr,
+            )
+            return SQL()
+        return super()._order_field_to_sql(table, field_expr, direction, nulls)
+
+    def _read_group_groupby(self, table: TableSQL, groupby_spec: str) -> SQL:
+        """Group on ``company_ids`` when asked to group on ``company_id``."""
+        fname = groupby_spec.split(":", 1)[0].split(".", 1)[0]
+        field = self._fields.get(fname)
+        if fname == "company_id" and field is not None and not field.store:
+            if groupby_spec != "company_id":
+                raise UserError(
+                    self.env._(
+                        "Grouping by %(spec)s is not supported on %(model)s "
+                        "because its Company field is computed from Companies. "
+                        "Group by Companies instead.",
+                        spec=groupby_spec,
+                        model=self._name,
+                    )
+                )
+            _logger.debug(
+                "%s: grouping on company_ids instead of the non-stored company_id.",
+                self._name,
+            )
+            return super()._read_group_groupby(table, "company_ids")
+        return super()._read_group_groupby(table, groupby_spec)
 
     def _multicompany_patch_vals(self, vals):
         """Patch vals to remove company_id and company_ids duplicity."""
@@ -101,11 +146,8 @@ class MultiCompanyAbstract(models.AbstractModel):
                     vals["company_ids"] = [fields.Command.link(company_id)]
             self._multicompany_patch_vals(vals)
         records = super().create(vals_list)
-        if any("company_ids" in vals for vals in vals_list):
-            # Creating with sudo/non-sudo won't populate the other cache (and
-            # vice versa) so we invalidate to ensure every user reads the
-            # up-to-date value.
-            records.invalidate_recordset(fnames=["company_ids"])
+        # Same sudo / non-sudo cache concern as in write()
+        records.invalidate_recordset(fnames=["company_ids"])
         return records
 
     def write(self, vals):

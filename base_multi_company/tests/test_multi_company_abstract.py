@@ -3,6 +3,8 @@
 # License LGPL-3 - See http://www.gnu.org/licenses/lgpl-3.0.html
 
 
+from odoo.exceptions import UserError
+from odoo.fields import Command
 from odoo.orm.model_classes import add_to_registry
 from odoo.tests import common
 
@@ -170,21 +172,31 @@ class TestMultiCompanyAbstract(common.TransactionCase):
             }
         )
         companies = company2 + company3
-        # Written with sudo: "user" no longer has company2 among its own
-        # allowed companies (base.res_company_rule_public restricts reading a
-        # company to those in the acting user's own company_ids), and reading
-        # it is required to link it here; this is orthogonal to what the test
-        # verifies (the company_id fallback compute below).
-        tester.sudo().write({"company_ids": [(6, False, companies.ids)]})
+        tester = self.test_model.create(
+            {
+                "name": "My tester without the main company",
+                "company_ids": [Command.set(companies.ids)],
+            }
+        )
+        tester = tester.with_user(user).with_context(
+            allowed_company_ids=user.company_ids.ids
+        )
         # Force recompute
         tester.invalidate_model(["company_id"])
         # Is not subset
+        # Fetch it with the admin user, who can read every company
         admin = self.env.user
         self.assertFalse(tester.with_user(admin).company_ids <= user.company_ids)
         self.assertNotEqual(tester.company_id.id, user.company_id.id)
         self.assertIn(tester.company_id.id, user.company_ids.ids)
         # Switch to a company not in tester.company_ids
         self.switch_user_company(user, company4)
+        tester = tester.with_context(
+            allowed_company_ids=[
+                user.company_id.id,
+                *(user.company_ids - user.company_id).ids,
+            ]
+        )
         # Force recompute
         tester.invalidate_model(["company_id"])
         self.assertNotEqual(user.company_id.id, tester.company_ids.ids)
@@ -214,7 +226,9 @@ class TestMultiCompanyAbstract(common.TransactionCase):
                 "company_ids": [(6, False, companies.ids)],
             }
         )
-        tester_obj = self.test_model.with_user(user)
+        tester_obj = self.test_model.with_user(user).with_context(
+            allowed_company_ids=companies.ids
+        )
         # We add both values
         tester = tester_obj.create(
             {
@@ -293,7 +307,9 @@ class TestMultiCompanyAbstract(common.TransactionCase):
                 "company_ids": [(6, False, companies.ids)],
             }
         )
-        tester_obj = self.test_model.with_user(user)
+        tester_obj = self.test_model.with_user(user).with_context(
+            allowed_company_ids=companies.ids
+        )
         # We add both values
         tester = tester_obj.create(
             {"name": "My tester", "company_ids": [(6, False, companies.ids)]}
@@ -312,14 +328,14 @@ class TestMultiCompanyAbstract(common.TransactionCase):
         self.assertFalse(tester.sudo().company_ids)
 
     def test_rule_in_false(self):
-        # Create an ir.access record rule imitating base.res_partner_rule
+        # Create an access record allowing shared records across companies.
         self.env["ir.access"].create(
             {
-                "name": "Test rule",
+                "name": "Test multi-company access",
                 "model_id": self.tester_model.id,
                 "group_id": self.ref("base.group_user"),
-                "operation": "crud",
-                "domain": repr([("company_id", "in", [False, self.company_1.id])]),
+                "operation": "r",
+                "domain": repr([("company_ids", "in", [False, self.company_1.id])]),
             }
         )
         user = common.new_test_user(
@@ -404,3 +420,92 @@ class TestMultiCompanyAbstract(common.TransactionCase):
         # The resulting value must be a real integer or False, never a NewId
         if company_id:
             self.assertIsInstance(company_id.id, int)
+
+    def test_order_by_company_id(self):
+        """Sorting on the non-stored ``company_id`` must not raise."""
+        self.add_company(self.company_2)
+        records = self.test_model.search([], order="name DESC, company_id, id DESC")
+        self.assertIn(self.record_1, records)
+
+    def test_order_by_company_id_alone(self):
+        """A term that is only ``company_id`` degrades to no ordering."""
+        self.test_model.search([], order="company_id")
+
+    def test_order_by_company_id_path(self):
+        """``company_id.name`` needs the column too and must be skipped."""
+        self.test_model.search([], order="company_id.name")
+
+    def test_order_by_stored_field_still_reaches_the_database(self):
+        """Only ``company_id`` may be dropped, never a real column."""
+        record_2 = self.test_model.create({"name": "zzz order tester"})
+        record_3 = self.test_model.create({"name": "aaa order tester"})
+        records = self.test_model.search(
+            [("id", "in", (record_2 + record_3).ids)],
+            order="name ASC, company_id, id DESC",
+        )
+        self.assertEqual(records.ids, [record_3.id, record_2.id])
+
+    def test_read_group_by_company_id(self):
+        """Grouping on ``company_id`` falls back to ``company_ids``."""
+        self.add_company(self.company_1)
+        self.add_company(self.company_2)
+        record_2 = self.test_model.create(
+            {
+                "name": "group tester",
+                "company_ids": [Command.set(self.company_2.ids)],
+            }
+        )
+        groups = self.test_model._read_group(
+            [("id", "in", (self.record_1 + record_2).ids)],
+            groupby=["company_id"],
+            aggregates=["__count"],
+        )
+        counts = {company.id: count for company, count in groups}
+        self.assertEqual(counts.get(self.company_1.id), 1)
+        self.assertEqual(counts.get(self.company_2.id), 2)
+
+    def test_read_group_by_company_id_returns_companies(self):
+        """The group key must still be a ``res.company`` recordset."""
+        self.add_company(self.company_2)
+        groups = self.test_model._read_group(
+            [("id", "=", self.record_1.id)],
+            groupby=["company_id"],
+            aggregates=["__count"],
+        )
+        self.assertEqual(len(groups), 1)
+        company, count = groups[0]
+        self.assertEqual(company, self.company_2)
+        self.assertEqual(count, 1)
+
+    def test_read_group_by_company_id_without_company(self):
+        """Records shared across all companies group under an empty company."""
+        self.assertFalse(self.record_1.sudo().company_ids)
+        groups = self.test_model._read_group(
+            [("id", "=", self.record_1.id)],
+            groupby=["company_id"],
+            aggregates=["__count"],
+        )
+        self.assertEqual(len(groups), 1)
+        company, count = groups[0]
+        self.assertFalse(company)
+        self.assertEqual(count, 1)
+
+    def test_read_group_by_company_id_path_is_refused_cleanly(self):
+        """A many2one path cannot be redirected to a many2many."""
+        with self.assertRaises(UserError):
+            self.test_model._read_group(
+                [],
+                groupby=["company_id.name"],
+                aggregates=["__count"],
+            )
+
+    def test_read_group_by_stored_field_is_untouched(self):
+        """Grouping on anything else must behave normally."""
+        self.test_model.create({"name": "test"})
+        groups = self.test_model._read_group(
+            [("name", "=", "test")],
+            groupby=["name"],
+            aggregates=["__count"],
+        )
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0][0], "test")
