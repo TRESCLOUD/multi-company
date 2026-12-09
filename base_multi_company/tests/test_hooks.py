@@ -12,10 +12,11 @@ class TestHooks(common.TransactionCase):
 
         access = self.env["ir.access"].create(
             {
-                "name": "Test Multi Company Rule",
+                "name": "Test Multi Company Access",
                 "model_id": self.env["ir.model"]
                 .search([("model", "=", "res.users")])
                 .id,
+                "group_id": self.ref("base.group_user"),
                 "operation": "crud",
                 "domain": "[(1, '=', 1)]",
             }

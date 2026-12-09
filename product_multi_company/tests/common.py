@@ -12,12 +12,6 @@ class ProductMultiCompanyCommon:
                 "name": "Product without company",
             }
         )
-        # `with_context(allowed_company_ids=...)` instead of `with_company()`:
-        # the latter keeps every other company the admin can access trailing
-        # in the context, which then leaks into any later `with_user()` on
-        # these records and makes env.company reject users scoped to a
-        # single company (v20 validates the whole allowed_company_ids list,
-        # not just the active one).
         cls.product_company_1 = cls.product_obj.with_context(
             allowed_company_ids=cls.company_1.ids
         ).create(
